@@ -634,6 +634,11 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
                 extracted_files.append(digital_file.model_dump())
         
         # Cleanup
+        shutil.rmtree(extract_dir)
+    finally:
+        temp_zip.unlink(missing_ok=True)
+    
+    return {"files": extracted_files, "count": len(extracted_files)}
 
 # ==================== CART ENDPOINTS ====================
 
