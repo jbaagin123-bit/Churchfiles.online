@@ -634,6 +634,884 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
                 extracted_files.append(digital_file.model_dump())
         
         # Cleanup
+
+# ==================== CART ENDPOINTS ====================
+
+@cart_router.get("")
+async def get_cart(request: Request, session_id: Optional[str] = None):
+    """Get cart by session or user"""
+    user = await get_current_user(request)
+    
+    query = {}
+    if user:
+        query["user_id"] = user.user_id
+    elif session_id:
+        query["session_id"] = session_id
+    else:
+        return {"cart": None, "items": [], "total": 0}
+    
+    cart = await db.carts.find_one(query, {"_id": 0})
+    
+    if not cart:
+        return {"cart": None, "items": [], "total": 0}
+    
+    # Get item details
+    items_with_details = []
+    total = 0
+    
+    for item in cart.get("items", []):
+        if item["item_type"] == "product":
+            product = await db.products.find_one({"product_id": item["item_id"]}, {"_id": 0})
+            if product:
+                items_with_details.append({
+                    **item,
+                    "name": product["name"],
+                    "price": product["price"],
+                    "thumbnail_url": product.get("thumbnail_url")
+                })
+                total += product["price"] * item.get("quantity", 1)
+        elif item["item_type"] == "bundle":
+            bundle = await db.bundles.find_one({"bundle_id": item["item_id"]}, {"_id": 0})
+            if bundle:
+                items_with_details.append({
+                    **item,
+                    "name": bundle["name"],
+                    "price": bundle["bundle_price"],
+                    "thumbnail_url": bundle.get("thumbnail_url")
+                })
+                total += bundle["bundle_price"] * item.get("quantity", 1)
+    
+    return {"cart": cart, "items": items_with_details, "total": total}
+
+@cart_router.post("/add")
+async def add_to_cart(request: Request):
+    """Add item to cart"""
+    body = await request.json()
+    item_type = body.get("item_type")  # product or bundle
+    item_id = body.get("item_id")
+    session_id = body.get("session_id")
+    quantity = body.get("quantity", 1)
+    
+    if not item_type or not item_id:
+        raise HTTPException(status_code=400, detail="item_type and item_id required")
+    
+    user = await get_current_user(request)
+    
+    # Find or create cart
+    query = {}
+    if user:
+        query["user_id"] = user.user_id
+    elif session_id:
+        query["session_id"] = session_id
+    else:
+        # Create new session
+        session_id = str(uuid.uuid4())
+        query["session_id"] = session_id
+    
+    cart = await db.carts.find_one(query, {"_id": 0})
+    
+    if not cart:
+        cart = Cart(
+            session_id=session_id if not user else None,
+            user_id=user.user_id if user else None,
+            items=[]
+        )
+        await db.carts.insert_one(serialize_doc(cart.model_dump()))
+        cart = cart.model_dump()
+    
+    # Check if item already in cart
+    items = cart.get("items", [])
+    found = False
+    for i, item in enumerate(items):
+        if item["item_type"] == item_type and item["item_id"] == item_id:
+            items[i]["quantity"] = items[i].get("quantity", 1) + quantity
+            found = True
+            break
+    
+    if not found:
+        items.append({
+            "item_type": item_type,
+            "item_id": item_id,
+            "quantity": quantity
+        })
+    
+    await db.carts.update_one(
+        query,
+        {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    
+    return {"message": "Item added to cart", "session_id": session_id or cart.get("session_id")}
+
+@cart_router.post("/remove")
+async def remove_from_cart(request: Request):
+    """Remove item from cart"""
+    body = await request.json()
+    item_type = body.get("item_type")
+    item_id = body.get("item_id")
+    session_id = body.get("session_id")
+    
+    user = await get_current_user(request)
+    
+    query = {}
+    if user:
+        query["user_id"] = user.user_id
+    elif session_id:
+        query["session_id"] = session_id
+    else:
+        raise HTTPException(status_code=400, detail="session_id required")
+    
+    cart = await db.carts.find_one(query, {"_id": 0})
+    if not cart:
+        raise HTTPException(status_code=404, detail="Cart not found")
+    
+    items = [i for i in cart.get("items", []) if not (i["item_type"] == item_type and i["item_id"] == item_id)]
+    
+    await db.carts.update_one(
+        query,
+        {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    
+    return {"message": "Item removed from cart"}
+
+@cart_router.delete("")
+async def clear_cart(request: Request, session_id: Optional[str] = None):
+    """Clear cart"""
+    user = await get_current_user(request)
+    
+    query = {}
+    if user:
+        query["user_id"] = user.user_id
+    elif session_id:
+        query["session_id"] = session_id
+    else:
+        raise HTTPException(status_code=400, detail="session_id required")
+    
+    await db.carts.delete_one(query)
+    return {"message": "Cart cleared"}
+
+# ==================== PAYMENTS ENDPOINTS ====================
+
+@payments_router.post("/checkout")
+async def create_checkout(request: Request):
+    """Create Stripe checkout session"""
+    body = await request.json()
+    items = body.get("items", [])  # [{item_type, item_id, quantity}]
+    user_email = body.get("email")
+    origin_url = body.get("origin_url")
+    
+    if not items:
+        raise HTTPException(status_code=400, detail="No items provided")
+    
+    if not origin_url:
+        raise HTTPException(status_code=400, detail="origin_url required")
+    
+    user = await get_current_user(request)
+    if user:
+        user_email = user.email
+    
+    if not user_email:
+        raise HTTPException(status_code=400, detail="Email required for checkout")
+    
+    # Calculate total and gather file IDs
+    total = 0.0
+    order_items = []
+    all_file_ids = []
+    
+    for item in items:
+        if item["item_type"] == "product":
+            product = await db.products.find_one({"product_id": item["item_id"]}, {"_id": 0})
+            if not product:
+                raise HTTPException(status_code=404, detail=f"Product {item['item_id']} not found")
+            
+            price = float(product["price"])
+            quantity = item.get("quantity", 1)
+            total += price * quantity
+            
+            order_items.append(OrderItem(
+                item_type="product",
+                item_id=item["item_id"],
+                item_name=product["name"],
+                price=price,
+                quantity=quantity
+            ))
+            all_file_ids.extend(product.get("file_ids", []))
+            
+        elif item["item_type"] == "bundle":
+            bundle = await db.bundles.find_one({"bundle_id": item["item_id"]}, {"_id": 0})
+            if not bundle:
+                raise HTTPException(status_code=404, detail=f"Bundle {item['item_id']} not found")
+            
+            price = float(bundle["bundle_price"])
+            quantity = item.get("quantity", 1)
+            total += price * quantity
+            
+            order_items.append(OrderItem(
+                item_type="bundle",
+                item_id=item["item_id"],
+                item_name=bundle["name"],
+                price=price,
+                quantity=quantity
+            ))
+            
+            # Get all product file IDs in bundle
+            for pid in bundle.get("product_ids", []):
+                prod = await db.products.find_one({"product_id": pid}, {"_id": 0})
+                if prod:
+                    all_file_ids.extend(prod.get("file_ids", []))
+    
+    # Create order
+    order = Order(
+        user_id=user.user_id if user else None,
+        user_email=user_email,
+        items=[item.model_dump() for item in order_items],
+        subtotal=total,
+        total=total,
+        currency=DEFAULT_CURRENCY,
+        status=OrderStatus.PENDING
+    )
+    
+    await db.orders.insert_one(serialize_doc(order.model_dump()))
+    
+    # Create Stripe checkout session
+    host_url = str(request.base_url).rstrip('/')
+    webhook_url = f"{host_url}/api/webhook/stripe"
+    
+    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    
+    success_url = f"{origin_url}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{origin_url}/payment/cancel"
+    
+    checkout_request = CheckoutSessionRequest(
+        amount=float(total),
+        currency=DEFAULT_CURRENCY.lower(),
+        success_url=success_url,
+        cancel_url=cancel_url,
+        metadata={
+            "order_id": order.order_id,
+            "user_email": user_email,
+            "user_id": user.user_id if user else "",
+            "file_ids": ",".join(all_file_ids)
+        },
+        payment_methods=["card"]
+    )
+    
+    session = await stripe_checkout.create_checkout_session(checkout_request)
+    
+    # Update order with session ID
+    await db.orders.update_one(
+        {"order_id": order.order_id},
+        {"$set": {"stripe_session_id": session.session_id}}
+    )
+    
+    # Create payment transaction
+    transaction = PaymentTransaction(
+        order_id=order.order_id,
+        user_id=user.user_id if user else None,
+        user_email=user_email,
+        amount=total,
+        currency=DEFAULT_CURRENCY,
+        stripe_session_id=session.session_id,
+        payment_status=PaymentStatus.INITIATED,
+        metadata=checkout_request.metadata
+    )
+    
+    await db.payment_transactions.insert_one(serialize_doc(transaction.model_dump()))
+    
+    return {
+        "checkout_url": session.url,
+        "session_id": session.session_id,
+        "order_id": order.order_id
+    }
+
+@payments_router.get("/status/{session_id}")
+async def get_payment_status(session_id: str, request: Request):
+    """Get payment status and process if paid"""
+    host_url = str(request.base_url).rstrip('/')
+    webhook_url = f"{host_url}/api/webhook/stripe"
+    
+    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    
+    try:
+        status = await stripe_checkout.get_checkout_status(session_id)
+    except Exception as e:
+        logger.error(f"Error getting checkout status: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+    
+    # Get transaction
+    transaction = await db.payment_transactions.find_one(
+        {"stripe_session_id": session_id},
+        {"_id": 0}
+    )
+    
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    
+    # Check if already processed
+    if transaction.get("payment_status") == PaymentStatus.PAID.value:
+        # Get order with download info
+        order = await db.orders.find_one(
+            {"stripe_session_id": session_id},
+            {"_id": 0}
+        )
+        return {
+            "status": status.status,
+            "payment_status": status.payment_status,
+            "order": order,
+            "already_processed": True
+        }
+    
+    # Process payment if paid
+    if status.payment_status == "paid":
+        order_id = transaction.get("order_id")
+        
+        # Update transaction
+        await db.payment_transactions.update_one(
+            {"stripe_session_id": session_id},
+            {"$set": {
+                "payment_status": PaymentStatus.PAID.value,
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }}
+        )
+        
+        # Get order
+        order = await db.orders.find_one({"order_id": order_id}, {"_id": 0})
+        
+        if order:
+            # Generate download token
+            download_token = str(uuid.uuid4())
+            expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+            
+            # Update order
+            await db.orders.update_one(
+                {"order_id": order_id},
+                {"$set": {
+                    "status": OrderStatus.PAID.value,
+                    "download_token": download_token,
+                    "download_expires_at": expires_at.isoformat(),
+                    "updated_at": datetime.now(timezone.utc).isoformat()
+                }}
+            )
+            
+            # Create download access
+            file_ids = transaction.get("metadata", {}).get("file_ids", "").split(",")
+            file_ids = [f for f in file_ids if f]
+            
+            access = DownloadAccess(
+                user_id=order.get("user_id"),
+                user_email=order["user_email"],
+                order_id=order_id,
+                file_ids=file_ids,
+                download_token=download_token,
+                expires_at=expires_at
+            )
+            
+            await db.download_access.insert_one(serialize_doc(access.model_dump()))
+            
+            # Get updated order
+            order = await db.orders.find_one({"order_id": order_id}, {"_id": 0})
+    
+    elif status.status == "expired":
+        await db.payment_transactions.update_one(
+            {"stripe_session_id": session_id},
+            {"$set": {
+                "payment_status": PaymentStatus.EXPIRED.value,
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }}
+        )
+        
+        await db.orders.update_one(
+            {"stripe_session_id": session_id},
+            {"$set": {
+                "status": OrderStatus.EXPIRED.value,
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }}
+        )
+    
+    # Get final order state
+    order = await db.orders.find_one(
+        {"stripe_session_id": session_id},
+        {"_id": 0}
+    )
+    
+    return {
+        "status": status.status,
+        "payment_status": status.payment_status,
+        "order": order
+    }
+
+# ==================== WEBHOOK ENDPOINT ====================
+
+@api_router.post("/webhook/stripe")
+async def stripe_webhook(request: Request):
+    """Handle Stripe webhooks"""
+    body = await request.body()
+    signature = request.headers.get("Stripe-Signature")
+    
+    host_url = str(request.base_url).rstrip('/')
+    webhook_url = f"{host_url}/api/webhook/stripe"
+    
+    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    
+    try:
+        webhook_response = await stripe_checkout.handle_webhook(body, signature)
+        
+        # Process webhook event
+        if webhook_response.payment_status == "paid":
+            session_id = webhook_response.session_id
+            
+            # Process like in status endpoint
+            transaction = await db.payment_transactions.find_one(
+                {"stripe_session_id": session_id},
+                {"_id": 0}
+            )
+            
+            if transaction and transaction.get("payment_status") != PaymentStatus.PAID.value:
+                order_id = transaction.get("order_id")
+                
+                await db.payment_transactions.update_one(
+                    {"stripe_session_id": session_id},
+                    {"$set": {
+                        "payment_status": PaymentStatus.PAID.value,
+                        "updated_at": datetime.now(timezone.utc).isoformat()
+                    }}
+                )
+                
+                order = await db.orders.find_one({"order_id": order_id}, {"_id": 0})
+                
+                if order:
+                    download_token = str(uuid.uuid4())
+                    expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+                    
+                    await db.orders.update_one(
+                        {"order_id": order_id},
+                        {"$set": {
+                            "status": OrderStatus.PAID.value,
+                            "download_token": download_token,
+                            "download_expires_at": expires_at.isoformat(),
+                            "updated_at": datetime.now(timezone.utc).isoformat()
+                        }}
+                    )
+                    
+                    file_ids = transaction.get("metadata", {}).get("file_ids", "").split(",")
+                    file_ids = [f for f in file_ids if f]
+                    
+                    access = DownloadAccess(
+                        user_id=order.get("user_id"),
+                        user_email=order["user_email"],
+                        order_id=order_id,
+                        file_ids=file_ids,
+                        download_token=download_token,
+                        expires_at=expires_at
+                    )
+                    
+                    await db.download_access.insert_one(serialize_doc(access.model_dump()))
+        
+        return {"status": "success"}
+    except Exception as e:
+        logger.error(f"Webhook error: {e}")
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+# ==================== ORDERS ENDPOINTS ====================
+
+@orders_router.get("")
+async def list_orders(request: Request, status: Optional[str] = None, limit: int = 50, skip: int = 0):
+    """List orders (admin sees all, users see their own)"""
+    user = await get_current_user(request)
+    
+    query = {}
+    if user:
+        if not user.is_admin:
+            query["user_id"] = user.user_id
+    else:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    
+    if status:
+        query["status"] = status
+    
+    total = await db.orders.count_documents(query)
+    orders = await db.orders.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    
+    return {"orders": orders, "total": total}
+
+@orders_router.get("/{order_id}")
+async def get_order(order_id: str, request: Request):
+    """Get single order"""
+    user = await get_current_user(request)
+    
+    order = await db.orders.find_one({"order_id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Check access
+    if user:
+        if not user.is_admin and order.get("user_id") != user.user_id:
+            raise HTTPException(status_code=403, detail="Access denied")
+    else:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    
+    return order
+
+@orders_router.get("/{order_id}/downloads")
+async def get_order_downloads(order_id: str, request: Request):
+    """Get download links for an order"""
+    user = await get_current_user(request)
+    
+    order = await db.orders.find_one({"order_id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Check access and payment status
+    if order.get("status") != OrderStatus.PAID.value:
+        raise HTTPException(status_code=400, detail="Order not paid")
+    
+    if user:
+        if not user.is_admin and order.get("user_id") != user.user_id:
+            raise HTTPException(status_code=403, detail="Access denied")
+    else:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    
+    # Get download access
+    access = await db.download_access.find_one({"order_id": order_id}, {"_id": 0})
+    if not access:
+        raise HTTPException(status_code=404, detail="Download access not found")
+    
+    # Get file details
+    files = await db.files.find(
+        {"file_id": {"$in": access.get("file_ids", [])}},
+        {"_id": 0}
+    ).to_list(100)
+    
+    download_token = access.get("download_token")
+    
+    # Add download URLs
+    for file in files:
+        file["download_url"] = f"/api/files/download/{file['file_id']}?token={download_token}"
+    
+    return {
+        "files": files,
+        "download_token": download_token,
+        "expires_at": access.get("expires_at"),
+        "download_count": access.get("download_count", 0),
+        "max_downloads": access.get("max_downloads", 5)
+    }
+
+# ==================== ADMIN ENDPOINTS ====================
+
+@admin_router.get("/dashboard")
+async def admin_dashboard(request: Request):
+    """Get admin dashboard stats"""
+    await require_admin(request)
+    
+    # Get stats
+    total_products = await db.products.count_documents({})
+    published_products = await db.products.count_documents({"status": ProductStatus.PUBLISHED.value})
+    draft_products = await db.products.count_documents({"status": ProductStatus.DRAFT.value})
+    
+    total_orders = await db.orders.count_documents({})
+    paid_orders = await db.orders.count_documents({"status": OrderStatus.PAID.value})
+    pending_orders = await db.orders.count_documents({"status": OrderStatus.PENDING.value})
+    
+    total_bundles = await db.bundles.count_documents({})
+    total_files = await db.files.count_documents({})
+    total_users = await db.users.count_documents({})
+    total_members = await db.user_memberships.count_documents({"status": "active"})
+    
+    # Calculate revenue
+    paid_orders_list = await db.orders.find(
+        {"status": OrderStatus.PAID.value},
+        {"_id": 0, "total": 1}
+    ).to_list(10000)
+    total_revenue = sum(o.get("total", 0) for o in paid_orders_list)
+    
+    # Recent orders
+    recent_orders = await db.orders.find({}, {"_id": 0}).sort("created_at", -1).limit(10).to_list(10)
+    
+    return {
+        "stats": {
+            "total_products": total_products,
+            "published_products": published_products,
+            "draft_products": draft_products,
+            "total_orders": total_orders,
+            "paid_orders": paid_orders,
+            "pending_orders": pending_orders,
+            "total_bundles": total_bundles,
+            "total_files": total_files,
+            "total_users": total_users,
+            "total_members": total_members,
+            "total_revenue": total_revenue,
+            "currency": DEFAULT_CURRENCY
+        },
+        "recent_orders": recent_orders
+    }
+
+@admin_router.post("/bulk-upload")
+async def admin_bulk_upload(
+    request: Request,
+    files: List[UploadFile] = File(...),
+    category_id: str = Form(...),
+    default_price: float = Form(0),
+    default_tags: str = Form("")  # comma-separated
+):
+    """Bulk upload files and create draft products"""
+    admin_user = await require_admin(request)
+    
+    tags_list = [t.strip() for t in default_tags.split(",") if t.strip()]
+    
+    # Create bulk upload job
+    job = BulkUploadJob(
+        admin_user_id=admin_user.user_id,
+        total_files=len(files),
+        category_id=category_id,
+        default_tags=tags_list,
+        default_price=default_price
+    )
+    
+    await db.bulk_upload_jobs.insert_one(serialize_doc(job.model_dump()))
+    
+    created_products = []
+    errors = []
+    
+    for file in files:
+        try:
+            # Upload file
+            file_ext = Path(file.filename).suffix.lower()
+            file_id = f"file_{uuid.uuid4().hex[:12]}"
+            stored_filename = f"{file_id}{file_ext}"
+            file_path = PROTECTED_DIR / stored_filename
+            
+            async with aiofiles.open(file_path, 'wb') as f:
+                content = await file.read()
+                await f.write(content)
+            
+            file_size = len(content)
+            file_type = file_ext.lstrip('.')
+            
+            # Create file record
+            digital_file = DigitalFile(
+                file_id=file_id,
+                file_name=file.filename,
+                file_url=f"/api/files/download/{file_id}",
+                file_size=file_size,
+                file_type=file_type,
+                versions=[FileVersion(
+                    version=1,
+                    file_url=f"/api/files/download/{file_id}",
+                    file_name=file.filename,
+                    file_size=file_size
+                ).model_dump()]
+            )
+            
+            await db.files.insert_one(serialize_doc(digital_file.model_dump()))
+            
+            # Create draft product
+            product_name = Path(file.filename).stem.replace("-", " ").replace("_", " ").title()
+            product_slug = Path(file.filename).stem.lower().replace(" ", "-").replace("_", "-")
+            
+            product = Product(
+                name=product_name,
+                slug=product_slug,
+                description=f"Digital resource: {product_name}",
+                price=default_price,
+                category_id=category_id,
+                tags=tags_list,
+                file_formats=[file_type],
+                file_ids=[file_id],
+                status=ProductStatus.DRAFT,
+                access_type=AccessType.PAID
+            )
+            
+            await db.products.insert_one(serialize_doc(product.model_dump()))
+            created_products.append(product.product_id)
+            
+        except Exception as e:
+            errors.append({"file": file.filename, "error": str(e)})
+    
+    # Update job status
+    await db.bulk_upload_jobs.update_one(
+        {"job_id": job.job_id},
+        {"$set": {
+            "status": "completed" if not errors else "completed_with_errors",
+            "processed_files": len(created_products),
+            "failed_files": len(errors),
+            "created_products": created_products,
+            "errors": errors,
+            "completed_at": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    
+    return {
+        "job_id": job.job_id,
+        "created_products": len(created_products),
+        "failed": len(errors),
+        "products": created_products,
+        "errors": errors
+    }
+
+@admin_router.get("/bulk-jobs")
+async def list_bulk_jobs(request: Request, limit: int = 20):
+    """List bulk upload jobs"""
+    await require_admin(request)
+    
+    jobs = await db.bulk_upload_jobs.find({}, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+    return {"jobs": jobs}
+
+@admin_router.get("/products")
+async def admin_list_products(
+    request: Request,
+    status: Optional[str] = None,
+    limit: int = 100,
+    skip: int = 0
+):
+    """List all products for admin (including drafts)"""
+    await require_admin(request)
+    
+    query = {}
+    if status:
+        query["status"] = status
+    
+    total = await db.products.count_documents(query)
+    products = await db.products.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    
+    return {"products": products, "total": total}
+
+@admin_router.get("/orders")
+async def admin_list_orders(request: Request, status: Optional[str] = None, limit: int = 100, skip: int = 0):
+    """List all orders for admin"""
+    await require_admin(request)
+    
+    query = {}
+    if status:
+        query["status"] = status
+    
+    total = await db.orders.count_documents(query)
+    orders = await db.orders.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    
+    return {"orders": orders, "total": total}
+
+@admin_router.get("/users")
+async def admin_list_users(request: Request, limit: int = 100, skip: int = 0):
+    """List all users for admin"""
+    await require_admin(request)
+    
+    total = await db.users.count_documents({})
+    users = await db.users.find({}, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    
+    return {"users": users, "total": total}
+
+# ==================== PUBLIC PAGES DATA ====================
+
+@api_router.get("/site-info")
+async def get_site_info():
+    """Get public site information"""
+    return {
+        "name": SITE_NAME,
+        "currency": DEFAULT_CURRENCY,
+        "currency_symbol": "₱"
+    }
+
+@api_router.get("/tags")
+async def list_tags():
+    """Get all unique tags from products"""
+    products = await db.products.find(
+        {"status": ProductStatus.PUBLISHED.value},
+        {"_id": 0, "tags": 1}
+    ).to_list(1000)
+    
+    all_tags = set()
+    for p in products:
+        all_tags.update(p.get("tags", []))
+    
+    return {"tags": sorted(list(all_tags))}
+
+# ==================== SETUP DEFAULT DATA ====================
+
+@api_router.post("/setup/init")
+async def initialize_store(request: Request):
+    """Initialize store with default categories and memberships (admin only)"""
+    user = await get_current_user(request)
+    if not user or not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    
+    # Check if already initialized
+    existing_categories = await db.categories.count_documents({})
+    if existing_categories > 0:
+        return {"message": "Store already initialized", "status": "skipped"}
+    
+    # Create default categories
+    default_categories = [
+        {"name": "Sermon Outlines", "slug": "sermon-outlines", "description": "Ready-to-use sermon outlines and notes", "icon": "📖", "order": 1},
+        {"name": "Bible Study Kits", "slug": "bible-study-kits", "description": "Complete Bible study materials", "icon": "📚", "order": 2},
+        {"name": "Worship & Ministry Templates", "slug": "worship-ministry-templates", "description": "Templates for worship and ministry", "icon": "🎵", "order": 3},
+        {"name": "Audio Resources", "slug": "audio-resources", "description": "Audio sermons and teachings", "icon": "🎧", "order": 4},
+    ]
+    
+    for cat_data in default_categories:
+        cat = Category(**cat_data)
+        await db.categories.insert_one(serialize_doc(cat.model_dump()))
+    
+    # Create default membership plans
+    default_memberships = [
+        {
+            "name": "Monthly Access",
+            "description": "Monthly subscription with limited library access",
+            "plan_type": MembershipPlan.MONTHLY.value,
+            "price": 299.0,
+            "features": [
+                "Access to basic resource library",
+                "Monthly new uploads",
+                "Email support"
+            ],
+            "is_active": True
+        },
+        {
+            "name": "Annual Access",
+            "description": "Full yearly subscription with complete library access",
+            "plan_type": MembershipPlan.ANNUAL.value,
+            "price": 999.0,
+            "features": [
+                "Full library access",
+                "All future uploads included",
+                "Priority email support",
+                "Exclusive member resources",
+                "Save ₱2,589 vs monthly"
+            ],
+            "is_active": True
+        }
+    ]
+    
+    for mem_data in default_memberships:
+        mem = Membership(**mem_data)
+        await db.memberships.insert_one(serialize_doc(mem.model_dump()))
+    
+    return {"message": "Store initialized successfully", "status": "success"}
+
+# ==================== INCLUDE ROUTERS ====================
+
+api_router.include_router(auth_router)
+api_router.include_router(products_router)
+api_router.include_router(bundles_router)
+api_router.include_router(categories_router)
+api_router.include_router(orders_router)
+api_router.include_router(memberships_router)
+api_router.include_router(files_router)
+api_router.include_router(admin_router)
+api_router.include_router(payments_router)
+api_router.include_router(cart_router)
+
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
+
         shutil.rmtree(extract_dir)
     finally:
         temp_zip.unlink(missing_ok=True)
